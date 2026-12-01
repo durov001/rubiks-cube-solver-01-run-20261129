@@ -1,7 +1,5 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { availableParallelism } from 'node:os';
 import { join } from 'node:path';
-import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
 const FACES = 'URFDLB';
 const [URF, UFL, ULB, UBR, DFR, DLF, DBL, DRB] = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -382,7 +380,7 @@ function buildSharedTables(numCubes: number): SharedTabs {
 
 const path = new Int8Array(64);
 let gCube!: Cube, gCubeIdx = 0, gFound: number[] | null = null, gFoundLen = 26;
-let gTicks = 0, gMaxTicks = 250_000, gGlobalHardEnd = Infinity, gDeadline = 0, gStop = false, gP2Spent = 0, gP2Cap = 0, gP2Stop = false;
+let gTicks = 0, gMaxTicks = 250_000, gStop = false, gP2Spent = 0, gP2Cap = 0, gP2Stop = false;
 let gAxis = 0, gInv = false, gD1 = 0, gMaxTotal = 24, gUseCorner18 = true;
 let gCp0 = 0, gUrf0 = 0, gFr0 = 0, gPar0 = 0, gUl0 = 0, gDf0 = 0;
 
@@ -405,7 +403,6 @@ function phase2(depth: number, togo: number, cp: number, ur: number, urf: number
     if (pUR[(24 * nUr + nFr) * 2 + nPar] > rem || pURF[(24 * nUrf + nFr) * 2 + nPar] > rem) continue;
     if (++gP2Spent > gP2Cap) { gP2Stop = true; return false; }
     if (++gTicks >= gMaxTicks || Atomics.load(sharedBest, gCubeIdx) <= gMaxTotal) { gStop = true; return false; }
-    if ((gTicks & 32767) === 0 && performance.now() > gGlobalHardEnd) { gStop = true; return false; }
     path[depth] = m;
     if (phase2(depth + 1, rem, nCp, nUr, nUrf, nFr, nPar, (m / 3) | 0)) return true;
     if (gStop || gP2Stop) return false;
@@ -503,7 +500,6 @@ function phase1Search(depth: number, togo: number, cls: number, sym: number, twi
       const nCp = mCP[cpBase + m];
       if (gUseCorner18 && pCorner18[nCp] > remTotal) continue;
       if (++gTicks >= gMaxTicks || Atomics.load(sharedBest, gCubeIdx) <= gMaxTotal) { gStop = true; return; }
-      if ((gTicks & 32767) === 0 && performance.now() > gGlobalHardEnd) { gStop = true; return; }
       path[depth] = m;
       phase1Search(depth + 1, 2, nCls, nSym, nT, nCp, (m / 3) | 0);
       if (gStop) return;
@@ -520,7 +516,6 @@ function phase1Search(depth: number, togo: number, cls: number, sym: number, twi
     const nCp = mCP[cpBase + m];
     if (gUseCorner18 && pCorner18[nCp] > remTotal) continue;
     if (++gTicks >= gMaxTicks || Atomics.load(sharedBest, gCubeIdx) <= gMaxTotal) { gStop = true; return; }
-    if ((gTicks & 32767) === 0 && performance.now() > gGlobalHardEnd) { gStop = true; return; }
     path[depth] = m;
     phase1Search(depth + 1, rem, nCls, nSym, nT, nCp, (m / 3) | 0);
     if (gStop) return;
@@ -552,41 +547,48 @@ function buildCubeState(cubeIdx: number, id: string, facelets: string): CubeStat
   return { cubeIdx, id, cube, views, best: [], bestLen: 26, minTotal, nextTarget: Math.max(minTotal, 15), nextD1Idx: 0, nextVi: 0 };
 }
 
-// Pass 1: Fast multi-view Kociemba tightening (~200ms/cube -> ~17-18 moves baseline on all 10 cubes)
+const PASS1_INITIAL_TICKS = 160_000;
+const PASS1_TIGHTEN_TICKS = 55_000;
+const PASS1_MAX_ROUNDS = 3;
+
+// Pass 1: Pure deterministic tick-bounded Kociemba pass (zero wall-clock cutoffs)
 function solveFastGuaranteed(st: CubeState): void {
   if (st.cube.isSolved()) { st.best = []; st.bestLen = 0; Atomics.store(sharedBest, st.cubeIdx, 0); return; }
   gCube = st.cube; gCubeIdx = st.cubeIdx; gUseCorner18 = false;
-  const pass1End = performance.now() + 220;
-  for (let d1 = 0; d1 <= 12; d1++) {
-    for (let vi = 0; vi < 6; vi++) {
-      const v = st.views[vi];
-      if (v.d0 > d1) continue;
-      const now = performance.now();
-      if (st.bestLen <= 22 && now >= pass1End) return;
-      gAxis = v.axis; gInv = v.inv; gCp0 = v.cp0; gUrf0 = v.urf0; gFr0 = v.fr0; gPar0 = v.par0; gUl0 = v.ul0; gDf0 = v.df0;
-      gD1 = d1; gMaxTotal = Math.min(23, st.bestLen - 1); gFound = null; gStop = false;
-      gTicks = 0; gMaxTicks = st.bestLen > 22 ? 120_000 : 45_000; gGlobalHardEnd = pass1End; gDeadline = pass1End;
-      phase1Search(0, d1, v.cls0, v.sym0, v.twist0, v.cp0, 6);
-      if (gFound !== null) {
-        st.best = gFound;
-        st.bestLen = gFoundLen;
-        if (st.bestLen <= 16) return;
+  for (let round = 0; round < PASS1_MAX_ROUNDS; round++) {
+    for (let d1 = 0; d1 <= 12; d1++) {
+      for (let vi = 0; vi < 6; vi++) {
+        const v = st.views[vi];
+        if (v.d0 > d1) continue;
+        gAxis = v.axis; gInv = v.inv; gCp0 = v.cp0; gUrf0 = v.urf0; gFr0 = v.fr0; gPar0 = v.par0; gUl0 = v.ul0; gDf0 = v.df0;
+        gD1 = d1; gMaxTotal = Math.min(23, st.bestLen - 1); gFound = null; gStop = false;
+        gTicks = 0; gMaxTicks = st.bestLen > 22 ? PASS1_INITIAL_TICKS : PASS1_TIGHTEN_TICKS;
+        phase1Search(0, d1, v.cls0, v.sym0, v.twist0, v.cp0, 6);
+        if (gFound !== null) {
+          st.best = gFound;
+          st.bestLen = gFoundLen;
+          if (st.bestLen <= 16) return;
+        }
       }
     }
+    if (st.bestLen <= 19) return;
   }
 }
 
 const D1_ORDER = [9, 10, 8, 11, 7, 12, 6, 5, 4, 3, 2, 1, 0, 13];
+const FIXED_SLICE_TICKS_MAIN = 260_000;
+const FIXED_SLICE_TICKS_SIDE = 140_000;
+const FIXED_STEP_TICKS = 1_200_000;
+const MAX_ROUND_ROBIN_PASSES = 36;
 
-// Pass 2: Deterministic tick-budgeted incremental optimal hunt with global wall-clock safety net
-function tightenCubeStep(st: CubeState, stepTickBudget: number, globalHardEnd: number): boolean {
+// Pass 2: Pure deterministic fixed-tick incremental hunt (zero wall-clock branching)
+function tightenCubeStep(st: CubeState, stepTickBudget: number): boolean {
   if (st.bestLen <= st.minTotal || st.nextTarget >= st.bestLen) return false;
-  if (performance.now() >= globalHardEnd) return false;
-  gCube = st.cube; gCubeIdx = st.cubeIdx; gUseCorner18 = true; gGlobalHardEnd = globalHardEnd;
+  gCube = st.cube; gCubeIdx = st.cubeIdx; gUseCorner18 = true;
   let remainingTicks = stepTickBudget;
   let didWork = false;
 
-  while (st.nextTarget < st.bestLen && remainingTicks > 0 && performance.now() < globalHardEnd) {
+  while (st.nextTarget < st.bestLen && remainingTicks > 0) {
     const targetLen = st.nextTarget;
     if (Atomics.load(sharedBest, st.cubeIdx) <= targetLen) {
       st.nextTarget++; st.nextD1Idx = 0; st.nextVi = 0; didWork = true; continue;
@@ -603,12 +605,13 @@ function tightenCubeStep(st: CubeState, stepTickBudget: number, globalHardEnd: n
         const vi = st.nextVi;
         const v = st.views[vi];
         if (d1 < v.d0) { st.nextVi++; continue; }
-        if (remainingTicks <= 0 || performance.now() >= globalHardEnd) { paused = true; break; }
+        if (remainingTicks <= 0) { paused = true; break; }
         didWork = true;
-        const sliceTicks = Math.min(remainingTicks, vi < 3 ? 260_000 : 140_000);
+        const baseSlice = vi < 3 ? FIXED_SLICE_TICKS_MAIN : FIXED_SLICE_TICKS_SIDE;
+        const sliceTicks = Math.min(remainingTicks, baseSlice);
         gAxis = v.axis; gInv = v.inv; gCp0 = v.cp0; gUrf0 = v.urf0; gFr0 = v.fr0; gPar0 = v.par0; gUl0 = v.ul0; gDf0 = v.df0;
         gD1 = d1; gFound = null; gStop = false;
-        gTicks = 0; gMaxTicks = sliceTicks; gDeadline = globalHardEnd;
+        gTicks = 0; gMaxTicks = sliceTicks;
         phase1Search(0, d1, v.cls0, v.sym0, v.twist0, v.cp0, 6);
         const spent = Math.min(sliceTicks, Math.max(1, gTicks));
         remainingTicks -= spent;
@@ -643,80 +646,34 @@ function tightenCubeStep(st: CubeState, stepTickBudget: number, globalHardEnd: n
   return didWork;
 }
 
-if (!isMainThread) {
-  attachTabs(workerData.tabs);
-  parentPort!.on('message', (task: { cubeIdx: number; id: string; facelets: string; cubeBudgetMs: number; globalHardEnd: number } | null) => {
-    if (!task) { process.exit(0); }
-    const st = buildCubeState(task.cubeIdx, task.id, task.facelets);
-    solveFastGuaranteed(st);
-    tightenCubeStep(st, task.cubeBudgetMs, task.globalHardEnd);
-    parentPort!.postMessage({ id: task.id, sol: st.best.map(moveName).join(' ') + '\n' });
-  });
-} else {
-  const procStart = performance.now();
-  const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-  const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const ids = readdirSync(I).sort();
-  const tabs = buildSharedTables(ids.length);
-  attachTabs(tabs);
+const I = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+const O = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+const ids = readdirSync(I).sort();
+const tabs = buildSharedTables(ids.length);
+attachTabs(tabs);
 
-  const rawCubes = ids.map((id, cubeIdx) => {
-    const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
-    if (!Cube.fromFacelets(facelets)) throw new Error(`${id}/cube.txt invalid`);
-    return { cubeIdx, id, facelets };
-  });
+const rawCubes = ids.map((id, cubeIdx) => {
+  const facelets = readFileSync(join(I, id, "cube.txt"), "utf8").trim();
+  if (!Cube.fromFacelets(facelets)) throw new Error(`${id}/cube.txt invalid`);
+  return { cubeIdx, id, facelets };
+});
 
-  // Hard global stop at 46s from process start (14s safety buffer under 60s 1-CPU grader limit)
-  const GLOBAL_HARD_END = procStart + 46_000;
-  const nCpus = Math.max(1, availableParallelism());
+// Forced single-thread deterministic execution with fixed tick budgets
+const states = rawCubes.map((c) => buildCubeState(c.cubeIdx, c.id, c.facelets));
+for (const st of states) solveFastGuaranteed(st);
 
-  if (nCpus === 1 || rawCubes.length === 1) {
-    const states = rawCubes.map((c) => buildCubeState(c.cubeIdx, c.id, c.facelets));
-    // PASS 1: Guarantee 100% of cubes have a valid verified solution in < 1 second total!
-    for (const st of states) solveFastGuaranteed(st);
-
-    // PASS 2: Fair round-robin tightening across all cubes until GLOBAL_HARD_END
-    let progress = true;
-    while (progress && performance.now() < GLOBAL_HARD_END) {
-      progress = false;
-      const active = states.filter((st) => st.bestLen > st.minTotal && st.nextTarget < st.bestLen);
-      if (active.length === 0) break;
-      const remMs = GLOBAL_HARD_END - performance.now();
-      const stepBudget = Math.max(300_000, Math.min(1_500_000, Math.floor((remMs * 950) / Math.max(1, active.length))));
-      for (const st of active) {
-        if (performance.now() >= GLOBAL_HARD_END) break;
-        if (tightenCubeStep(st, stepBudget, GLOBAL_HARD_END)) progress = true;
-      }
-    }
-
-    for (const st of states) {
-      mkdirSync(join(O, st.id), { recursive: true });
-      writeFileSync(join(O, st.id, 'solution.txt'), st.best.map(moveName).join(' ') + '\n');
-    }
-    process.exit(0);
-  } else {
-    const availMs = Math.max(2_000, GLOBAL_HARD_END - performance.now() - 1_000);
-    const perCubeBudget = Math.floor((availMs * Math.min(nCpus, rawCubes.length)) / Math.max(1, rawCubes.length));
-    const nWorkers = Math.min(rawCubes.length, nCpus);
-    let cursor = 0, done = 0;
-    for (let w = 0; w < nWorkers; w++) {
-      const worker = new Worker(new URL(import.meta.url), { workerData: { tabs } });
-      const dispatch = () => {
-        if (cursor < rawCubes.length) {
-          const c = rawCubes[cursor++];
-          worker.postMessage({ ...c, cubeBudgetMs: perCubeBudget, globalHardEnd: GLOBAL_HARD_END });
-        } else {
-          worker.postMessage(null);
-        }
-      };
-      worker.on('message', (res: { id: string; sol: string }) => {
-        mkdirSync(join(O, res.id), { recursive: true });
-        writeFileSync(join(O, res.id, 'solution.txt'), res.sol);
-        done++;
-        if (done === rawCubes.length) process.exit(0);
-        dispatch();
-      });
-      dispatch();
-    }
+for (let rr = 0; rr < MAX_ROUND_ROBIN_PASSES; rr++) {
+  let progress = false;
+  const active = states.filter((st) => st.bestLen > st.minTotal && st.nextTarget < st.bestLen);
+  if (active.length === 0) break;
+  for (const st of active) {
+    if (tightenCubeStep(st, FIXED_STEP_TICKS)) progress = true;
   }
+  if (!progress) break;
 }
+
+for (const st of states) {
+  mkdirSync(join(O, st.id), { recursive: true });
+  writeFileSync(join(O, st.id, "solution.txt"), st.best.map(moveName).join(" ") + "\n");
+}
+process.exit(0);
